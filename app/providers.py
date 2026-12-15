@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import HTTPException, status
 import httpx
 
-from app.config import settings
+from app.config import redact_secrets, settings
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +67,9 @@ def _extract_error_detail(response: httpx.Response) -> str:
         if isinstance(body, dict):
             error = body.get("error")
             if isinstance(error, dict) and error.get("message"):
-                return str(error["message"])
+                return redact_secrets(str(error["message"]))
             if body.get("detail"):
-                return str(body["detail"])
+                return redact_secrets(str(body["detail"]))
     except ValueError:
         pass
     return f"Upstream HTTP {response.status_code}"
@@ -101,9 +101,10 @@ async def _post_completion(
     try:
         response = await client.post(url, json=payload, headers=headers)
     except (httpx.TimeoutException, httpx.RequestError) as exc:
+        safe_err = redact_secrets(str(exc)) or type(exc).__name__
         if allow_fallback_on_error:
-            raise _RetryableProviderError(str(exc)) from exc
-        logger.warning("Gemini fallback failed with network/timeout error: %s", exc)
+            raise _RetryableProviderError(safe_err) from exc
+        logger.warning("Gemini fallback failed with network/timeout error: %s", safe_err)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Both primary (Groq) and fallback (Gemini) providers failed.",

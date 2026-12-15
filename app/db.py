@@ -67,13 +67,18 @@ def check_db_connectivity() -> bool:
             return row == (1,)
 
 
+def _round_inr(value: float) -> float:
+    """Round INR monetary amounts to 6 decimal places to avoid float drift."""
+    return round(float(value), 6)
+
+
 def _row_to_api_key(row: tuple[Any, ...]) -> dict[str, Any]:
     """Map an api_keys database row tuple to a dictionary."""
     return {
         "id": row[0],
         "name": row[1],
-        "budget_limit_inr": row[2],
-        "spent_inr": row[3],
+        "budget_limit_inr": _round_inr(row[2]),
+        "spent_inr": _round_inr(row[3]),
         "is_active": row[4],
         "created_at": row[5],
     }
@@ -117,7 +122,7 @@ def reserve_budget(key_id: int, reserve_inr: float) -> bool:
     """
     query = """
         UPDATE api_keys
-        SET spent_inr = spent_inr + %s
+        SET spent_inr = ROUND((spent_inr + %s)::NUMERIC, 6)::DOUBLE PRECISION
         WHERE id = %s
           AND is_active = true
           AND (spent_inr + %s) <= budget_limit_inr
@@ -134,7 +139,7 @@ def refund_budget(key_id: int, reserve_inr: float) -> None:
     """Refund a prior budget reservation when upstream LLM calls fail."""
     query = """
         UPDATE api_keys
-        SET spent_inr = GREATEST(0.0, spent_inr - %s)
+        SET spent_inr = ROUND(GREATEST(0.0, spent_inr - %s)::NUMERIC, 6)::DOUBLE PRECISION
         WHERE id = %s;
     """
     with get_db_connection() as conn:
@@ -154,7 +159,8 @@ def record_usage_and_reconcile_spend(
     status: str,
 ) -> None:
     """Insert a usage_logs row and reconcile spent_inr by (cost_inr - reserve_inr) in one transaction."""
-    delta_inr = round(cost_inr - reserve_inr, 6)
+    clean_cost = _round_inr(cost_inr)
+    delta_inr = _round_inr(clean_cost - reserve_inr)
     insert_log_sql = """
         INSERT INTO usage_logs (
             key_id,
@@ -171,7 +177,7 @@ def record_usage_and_reconcile_spend(
     # Adjust the pre-reserved spent_inr by the difference between actual and reserved cost.
     reconcile_spend_sql = """
         UPDATE api_keys
-        SET spent_inr = GREATEST(0.0, spent_inr + %s)
+        SET spent_inr = ROUND(GREATEST(0.0, spent_inr + %s)::NUMERIC, 6)::DOUBLE PRECISION
         WHERE id = %s;
     """
     with get_db_connection() as conn:
@@ -184,7 +190,7 @@ def record_usage_and_reconcile_spend(
                     provider,
                     prompt_tokens,
                     completion_tokens,
-                    cost_inr,
+                    clean_cost,
                     latency_ms,
                     status,
                 ),
@@ -236,7 +242,9 @@ def get_usage_report(key_id: int) -> dict[str, Any] | None:
             cur.execute(recent_sql, (key_id,))
             recent_rows = cur.fetchall()
 
-    name, budget_limit_inr, spent_inr = key_row
+    name, raw_budget_limit, raw_spent = key_row
+    budget_limit_inr = _round_inr(raw_budget_limit)
+    spent_inr = _round_inr(raw_spent)
     total_requests, total_prompt_tokens, total_completion_tokens = totals_row
     recent_logs = [
         {
@@ -245,7 +253,7 @@ def get_usage_report(key_id: int) -> dict[str, Any] | None:
             "provider": row[2],
             "prompt_tokens": row[3],
             "completion_tokens": row[4],
-            "cost_inr": row[5],
+            "cost_inr": _round_inr(row[5]),
             "latency_ms": row[6],
             "status": row[7],
             "created_at": row[8],
@@ -253,10 +261,11 @@ def get_usage_report(key_id: int) -> dict[str, Any] | None:
         for row in recent_rows
     ]
     return {
+        "id": key_id,
         "name": name,
         "budget_limit_inr": budget_limit_inr,
         "spent_inr": spent_inr,
-        "remaining_inr": round(max(budget_limit_inr - spent_inr, 0.0), 6),
+        "remaining_inr": _round_inr(max(budget_limit_inr - spent_inr, 0.0)),
         "total_requests": total_requests,
         "total_prompt_tokens": total_prompt_tokens,
         "total_completion_tokens": total_completion_tokens,

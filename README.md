@@ -9,7 +9,9 @@ Copy `.env.example` to `.env` and fill in your values:
 - `DATABASE_URL` — PostgreSQL connection URI (e.g. `postgresql://postgres:password@localhost:5432/llm_gateway`)
 - `PRIMARY_API_KEY` — Groq API key
 - `FALLBACK_API_KEY` — Gemini API key
-- `ADMIN_SECRET` — Secret required in `X-Admin-Secret` for `POST /admin/keys`
+- `ADMIN_SECRET` — Secret required in `X-Admin-Secret` for `POST /admin/keys` and `GET /admin/keys/{key_id}/usage`
+
+Requests larger than **256 KB** (via `Content-Length` or chunked transfer) are rejected with HTTP `413`.
 
 ## Run Locally
 
@@ -42,14 +44,26 @@ curl -X POST http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"messages":[{"role":"user","content":"Say hello in one sentence."}]}'
 
-# 4. Check spend & recent logs
+# 4. Check spend & recent logs (virtual key)
 curl -H "Authorization: Bearer <VIRTUAL_KEY>" http://localhost:8000/usage
+
+# 5. Check spend & recent logs by key ID (admin)
+curl -H "X-Admin-Secret: $ADMIN_SECRET" http://localhost:8000/admin/keys/1/usage
 ```
 
 Or run the automated verification script:
 
 ```bash
 BASE_URL=http://localhost:8000 ADMIN_SECRET=your_admin_secret bash scripts/verify.sh
+```
+
+## Run Tests (`pytest`)
+
+Install dev dependencies and run the offline test suite (uses an in-memory thread-safe store and mocked `httpx` responses—no live database or provider keys required):
+
+```bash
+pip install -r requirements-dev.txt
+pytest -v
 ```
 
 ## Deploy (Docker / Render / Railway)

@@ -13,6 +13,7 @@ from app.auth import (
     verify_admin_secret,
     verify_virtual_key,
 )
+from app.config import redact_secrets
 from app.db import (
     check_db_connectivity,
     create_api_key,
@@ -27,6 +28,64 @@ from app.providers import call_chat_completion
 
 logger = logging.getLogger(__name__)
 INDEX_HTML_PATH = Path(__file__).resolve().parent / "static" / "index.html"
+MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KB
+
+
+class PayloadSizeLimitMiddleware:
+    """Reject HTTP requests larger than max_bytes (both Content-Length and chunked)."""
+
+    def __init__(self, asgi_app: Any, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> None:
+        self.asgi_app = asgi_app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        for header_name, header_value in scope.get("headers", []):
+            if header_name.lower() == b"content-length":
+                try:
+                    content_length = int(header_value)
+                except ValueError:
+                    content_length = 0
+                if content_length > self.max_bytes:
+                    response = JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request payload too large (max 256 KB)."},
+                    )
+                    await response(scope, receive, send)
+                    return
+
+        bytes_received = 0
+        exceeded = False
+        response_started = False
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal bytes_received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                bytes_received += len(message.get("body", b""))
+                if bytes_received > self.max_bytes:
+                    exceeded = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+            return message
+
+        async def tracked_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if exceeded and not response_started:
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        await self.asgi_app(scope, limited_receive, tracked_send)
+        if exceeded and not response_started:
+            response = JSONResponse(
+                status_code=413,
+                content={"detail": "Request payload too large (max 256 KB)."},
+            )
+            await response(scope, receive, send)
 
 
 class CreateKeyRequest(BaseModel):
@@ -79,6 +138,7 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.add_middleware(PayloadSizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
 
 
 @app.get("/", include_in_schema=False)
@@ -93,7 +153,7 @@ def health_check() -> JSONResponse:
     try:
         is_connected = check_db_connectivity()
     except Exception as exc:
-        logger.warning("Database health check failed: %s", exc)
+        logger.warning("Database health check failed: %s", redact_secrets(str(exc)))
         is_connected = False
 
     if not is_connected:
@@ -133,18 +193,32 @@ def create_virtual_key(payload: CreateKeyRequest) -> CreateKeyResponse:
     )
 
 
-@app.get("/usage")
-def get_usage(
-    api_key: dict[str, Any] = Depends(authenticate_virtual_key),
-) -> dict[str, Any]:
-    """Return spend, token totals, and recent logs without blocking over-budget keys."""
-    report = get_usage_report(api_key["id"])
+def _fetch_usage_or_404(key_id: int) -> dict[str, Any]:
+    """Return a key's usage report or raise 404 if the key ID does not exist."""
+    report = get_usage_report(key_id)
     if report is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="API key not found.",
         )
     return report
+
+
+@app.get(
+    "/admin/keys/{key_id}/usage",
+    dependencies=[Depends(verify_admin_secret)],
+)
+def get_admin_key_usage(key_id: int) -> dict[str, Any]:
+    """Return usage and spend report for any key ID (protected by X-Admin-Secret)."""
+    return _fetch_usage_or_404(key_id)
+
+
+@app.get("/usage")
+def get_usage(
+    api_key: dict[str, Any] = Depends(authenticate_virtual_key),
+) -> dict[str, Any]:
+    """Return spend, token totals, and recent logs without blocking over-budget keys."""
+    return _fetch_usage_or_404(api_key["id"])
 
 
 @app.post("/v1/chat/completions")
@@ -166,6 +240,7 @@ async def chat_completions(
             detail="Budget limit exceeded for this API key.",
         )
 
+    reconciled = False
     try:
         result = await call_chat_completion(
             messages=payload.messages,
@@ -174,26 +249,36 @@ async def chat_completions(
             max_tokens=payload.max_tokens,
             stream=payload.stream,
         )
-    except Exception:
-        refund_budget(api_key["id"], reserve_inr)
-        raise
 
-    usage = result.data.get("usage") or {}
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
-    cost_inr = calculate_cost_inr(result.model, prompt_tokens, completion_tokens)
+        usage = result.data.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        cost_inr = round(
+            calculate_cost_inr(result.model, prompt_tokens, completion_tokens), 6
+        )
 
-    record_usage_and_reconcile_spend(
-        key_id=api_key["id"],
-        model=result.model,
-        provider=result.provider,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        cost_inr=cost_inr,
-        reserve_inr=reserve_inr,
-        latency_ms=result.latency_ms,
-        status="success",
-    )
+        record_usage_and_reconcile_spend(
+            key_id=api_key["id"],
+            model=result.model,
+            provider=result.provider,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_inr=cost_inr,
+            reserve_inr=reserve_inr,
+            latency_ms=result.latency_ms,
+            status="success",
+        )
+        reconciled = True
+    finally:
+        if not reconciled:
+            try:
+                refund_budget(api_key["id"], reserve_inr)
+            except Exception as refund_exc:
+                logger.error(
+                    "Failed to refund reserved budget for key_id=%s: %s",
+                    api_key["id"],
+                    redact_secrets(str(refund_exc)) or type(refund_exc).__name__,
+                )
 
     response_body = dict(result.data)
     response_body["gateway_meta"] = {
