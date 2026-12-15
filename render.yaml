@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: llm-gateway
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: PRIMARY_API_KEY
+        sync: false
+      - key: FALLBACK_API_KEY
+        sync: false
+      - key: ADMIN_SECRET
+        sync: false
